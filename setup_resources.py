@@ -1,4 +1,4 @@
-﻿"""
+"""
 =============================================================================
                   openWakeWord Resource & Model Setup
 =============================================================================
@@ -100,11 +100,16 @@ def main():
     print("Testing ONNXRuntime graph initialization...")
     try:
         import onnxruntime as ort
+        try:
+            import hardware_accel
+            providers = hardware_accel.get_onnx_providers("auto", ort.get_available_providers())
+        except Exception:
+            providers = ["CPUExecutionProvider"]
         melspec_path = PROJECT_ROOT / "openwakeword" / "openwakeword" / "resources" / "models" / "melspectrogram.onnx"
         embed_path = PROJECT_ROOT / "openwakeword" / "openwakeword" / "resources" / "models" / "embedding_model.onnx"
-        _ = ort.InferenceSession(str(melspec_path), providers=["CPUExecutionProvider"])
-        _ = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
-        print("[PASS] Base ONNX encoders loaded into ONNXRuntime with CPU provider.")
+        sess = ort.InferenceSession(str(melspec_path), providers=providers)
+        _ = ort.InferenceSession(str(embed_path), providers=providers)
+        print(f"[PASS] Base ONNX encoders loaded into ONNXRuntime (Active provider: {sess.get_providers()[0]}).")
     except Exception as e:
         print(f"[FAIL] ONNX verification failed: {e}")
         sys.exit(1)

@@ -20,18 +20,35 @@ from openwakeword.data import generate_adversarial_texts, augment_clips, mmap_ba
 from openwakeword.utils import compute_features_from_generator
 from openwakeword.utils import AudioFeatures
 
+try:
+    import hardware_accel
+except ImportError:
+    hardware_accel = None
+
+
+def _empty_accel_cache():
+    if hardware_accel is not None:
+        hardware_accel.empty_device_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
 
 # Base model class for an openwakeword model
 class Model(nn.Module):
     def __init__(self, n_classes=1, input_shape=(16, 96), model_type="dnn",
-                 layer_dim=128, n_blocks=1, seconds_per_example=None):
+                 layer_dim=128, n_blocks=1, seconds_per_example=None, device_mode=None):
         super().__init__()
 
         # Store inputs as attributes
         self.n_classes = n_classes
         self.input_shape = input_shape
         self.seconds_per_example = seconds_per_example
-        self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+        if hardware_accel is not None:
+            self.device = hardware_accel.get_torch_device("classifier", device_mode, model_type)
+            self._is_directml = hardware_accel.is_directml_device(self.device)
+        else:
+            self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+            self._is_directml = False
         self.best_models = []
         self.best_model_scores = []
         self.best_val_fp = 1000
@@ -131,8 +148,22 @@ class Model(nn.Module):
         self.history = collections.defaultdict(list)
 
         # Define optimizer and loss
-        self.loss = torch.nn.functional.binary_cross_entropy if n_classes == 1 else nn.functional.cross_entropy
-        self.optimizer = optim.Adam(self.model.parameters(), lr=0.0001)
+        if n_classes == 1 and self._is_directml:
+            # Native DirectML-friendly binary cross entropy without CPU kernel fallback
+            def _dml_bce(pred, target, weight=None):
+                p = pred.clamp(1e-6, 1.0 - 1e-6)
+                bce = -(target * torch.log(p) + (1.0 - target) * torch.log(1.0 - p))
+                if weight is not None:
+                    bce = bce * weight
+                return bce.mean()
+            self.loss = _dml_bce
+        else:
+            self.loss = torch.nn.functional.binary_cross_entropy if n_classes == 1 else nn.functional.cross_entropy
+
+        adam_kwargs = {"lr": 0.0001}
+        if self._is_directml:
+            adam_kwargs["foreach"] = False
+        self.optimizer = optim.Adam(self.model.parameters(), **adam_kwargs)
 
     def save_model(self, output_path):
         """
@@ -173,11 +204,11 @@ class Model(nn.Module):
                                target_lr=1e-3
                                ):
         # Cosine decay
-        learning_rate = 0.5 * target_lr * (1 + np.cos(np.pi * (global_step - warmup_steps - hold)
-                                           / float(total_steps - warmup_steps - hold)))
+        decay_denom = max(1.0, float(total_steps - warmup_steps - hold))
+        learning_rate = 0.5 * target_lr * (1 + np.cos(np.pi * (global_step - warmup_steps - hold) / decay_denom))
 
         # Target LR * progress of warmup (=1 at the final warmup step)
-        warmup_lr = target_lr * (global_step / warmup_steps)
+        warmup_lr = target_lr * (global_step / max(1, warmup_steps))
 
         # Choose between `warmup_lr`, `target_lr` and `learning_rate` based on whether
         # `global_step < warmup_steps` and we're still holding.
@@ -235,13 +266,15 @@ class Model(nn.Module):
         """
         # Get false positive rates for each model
         false_positive_rates = [0]*len(self.best_models)
-        for batch in false_positive_validate_data:
-            x_val, y_val = batch[0].to(self.device), batch[1].to(self.device)
-            for mdl_ndx, model in tqdm(enumerate(self.best_models), total=len(self.best_models),
-                                       desc="Find best checkpoints by false positive rate"):
+        for mdl_ndx, model in tqdm(enumerate(self.best_models), total=len(self.best_models),
+                                   desc="Find best checkpoints by false positive rate"):
+            model_eval = model.to(self.device)
+            for batch in false_positive_validate_data:
+                x_val, y_val = batch[0].to(self.device), batch[1].detach().cpu()
                 with torch.no_grad():
-                    val_ps = model(x_val)
-                    false_positive_rates[mdl_ndx] = false_positive_rates[mdl_ndx] + self.fp(val_ps, y_val[..., None]).detach().cpu().numpy()
+                    val_ps = model_eval(x_val).detach().cpu()
+                    false_positive_rates[mdl_ndx] = false_positive_rates[mdl_ndx] + self.fp(val_ps, y_val[..., None]).numpy()
+            model.to("cpu")
         false_positive_rates = [fp/val_set_hrs for fp in false_positive_rates]
 
         candidate_model_ndx = [ndx for ndx, fp in enumerate(false_positive_rates) if fp <= max_fp_per_hour]
@@ -293,7 +326,7 @@ class Model(nn.Module):
             logging.info("Increasing weight on negative examples to reduce false positives...")
 
         weights = np.linspace(1, max_negative_weight, int(steps)).tolist()
-        val_steps = np.linspace(1, steps, 20).astype(np.int16)
+        val_steps = np.linspace(1, steps, 20).astype(np.int64)
         self.train_model(
                     X=X_train,
                     X_val=X_val,
@@ -313,7 +346,7 @@ class Model(nn.Module):
             logging.info("Increasing weight on negative examples to reduce false positives...")
 
         weights = np.linspace(1, max_negative_weight, int(steps)).tolist()
-        val_steps = np.linspace(1, steps, 20).astype(np.int16)
+        val_steps = np.linspace(1, steps, 20).astype(np.int64)
         self.train_model(
                     X=X_train,
                     X_val=X_val,
@@ -324,18 +357,19 @@ class Model(nn.Module):
                     hold_steps=steps//3, lr=lr, val_set_hrs=val_set_hrs)
 
         # Merge best models
-        logging.info("Merging checkpoints above the 90th percentile into single model...")
-        accuracy_percentile = np.percentile(self.history["val_accuracy"], 90)
-        recall_percentile = np.percentile(self.history["val_recall"], 90)
-        fp_percentile = np.percentile(self.history["val_fp_per_hr"], 10)
-
-        # Get models above the 90th percentile
         models = []
-        for model, score in zip(self.best_models, self.best_model_scores):
-            if score["val_accuracy"] >= accuracy_percentile and \
-                    score["val_recall"] >= recall_percentile and \
-                    score["val_fp_per_hr"] <= fp_percentile:
-                models.append(model)
+        if len(self.best_models) > 0 and len(self.history.get("val_accuracy", [])) > 0:
+            logging.info("Merging checkpoints above the 90th percentile into single model...")
+            accuracy_percentile = np.percentile(self.history["val_accuracy"], 90)
+            recall_percentile = np.percentile(self.history["val_recall"], 90)
+            fp_percentile = np.percentile(self.history["val_fp_per_hr"], 10)
+
+            # Get models above the 90th percentile
+            for model, score in zip(self.best_models, self.best_model_scores):
+                if score["val_accuracy"] >= accuracy_percentile and \
+                        score["val_recall"] >= recall_percentile and \
+                        score["val_fp_per_hr"] <= fp_percentile:
+                    models.append(model)
 
         if len(models) > 0:
             combined_model = self.average_models(models=models)
@@ -343,21 +377,28 @@ class Model(nn.Module):
             combined_model = self.model
 
         # Report validation metrics for combined model
+        combined_model = combined_model.to(self.device)
         with torch.no_grad():
+            all_val_ps = []
+            all_val_y = []
             for batch in X_val:
-                x, y = batch[0].to(self.device), batch[1].to(self.device)
-                val_ps = combined_model(x)
+                x = batch[0].to(self.device)
+                all_val_ps.append(combined_model(x).detach().cpu())
+                all_val_y.append(batch[1].detach().cpu())
 
-            combined_model_recall = self.recall(val_ps, y[..., None]).detach().cpu().numpy()
-            combined_model_accuracy = self.accuracy(val_ps, y[..., None].to(torch.int64)).detach().cpu().numpy()
+            val_ps_cat = torch.cat(all_val_ps, dim=0)
+            val_y_cat = torch.cat(all_val_y, dim=0)
+            combined_model_recall = self.recall(val_ps_cat, val_y_cat[..., None]).numpy()
+            combined_model_accuracy = self.accuracy(val_ps_cat, val_y_cat[..., None].to(torch.int64)).numpy()
 
             combined_model_fp = 0
             for batch in false_positive_val_data:
-                x_val, y_val = batch[0].to(self.device), batch[1].to(self.device)
-                val_ps = combined_model(x_val)
+                x_val = batch[0].to(self.device)
+                y_val = batch[1].detach().cpu()
+                val_ps = combined_model(x_val).detach().cpu()
                 combined_model_fp += self.fp(val_ps, y_val[..., None])
 
-            combined_model_fp_per_hr = (combined_model_fp/val_set_hrs).detach().cpu().numpy()
+            combined_model_fp_per_hr = (combined_model_fp/val_set_hrs).numpy()
 
         logging.info(f"\n################\nFinal Model Accuracy: {combined_model_accuracy}"
                      f"\nFinal Model Recall: {combined_model_recall}\nFinal Model False Positives per Hour: {combined_model_fp_per_hr}"
@@ -425,7 +466,11 @@ class Model(nn.Module):
 
         # Save ONNX model
         logging.info(f"####\nSaving ONNX mode as '{os.path.join(output_dir, model_name + '.onnx')}'")
-        model_to_save = copy.deepcopy(model)
+        model_to_save = (
+            hardware_accel.safe_deepcopy_model(model, self.device)
+            if hardware_accel is not None
+            else copy.deepcopy(model.to("cpu"))
+        )
         torch.onnx.export(model_to_save.to("cpu"), torch.rand(self.input_shape)[None, ],
                           os.path.join(output_dir, model_name + ".onnx"), opset_version=13)
 
@@ -435,9 +480,12 @@ class Model(nn.Module):
                     false_positive_val_data=None, positive_test_clips=None,
                     negative_weight_schedule=[1],
                     val_steps=[250], lr=0.0001, val_set_hrs=1):
-        # Move models and main class to target device
+        # Move models to target device, keeping CPU metrics on host for DirectML compatibility
         self.to(self.device)
         self.model.to(self.device)
+        if self.n_classes == 1:
+            self.recall = self.recall.to("cpu")
+            self.accuracy = self.accuracy.to("cpu")
 
         # Train model
         accumulation_steps = 1
@@ -501,10 +549,12 @@ class Model(nn.Module):
 
                     self.history["loss"].append(loss.detach().cpu().numpy())
 
-                    # Compute training metrics and log them
-                    fp = self.fp(accumulated_predictions, accumulated_labels if self.n_classes == 1 else y)
+                    # Compute training metrics on CPU to support DirectML & ROCm identically
+                    acc_pred_cpu = accumulated_predictions.detach().cpu()
+                    acc_lbl_cpu = accumulated_labels.detach().cpu()
+                    fp = self.fp(acc_pred_cpu, acc_lbl_cpu if self.n_classes == 1 else y.detach().cpu())
                     self.n_fp += fp
-                    self.history["recall"].append(self.recall(accumulated_predictions, accumulated_labels).detach().cpu().numpy())
+                    self.history["recall"].append(self.recall(acc_pred_cpu, acc_lbl_cpu).numpy())
 
                     accumulated_predictions = torch.Tensor([]).to(self.device)
                     accumulated_labels = torch.Tensor([]).to(self.device)
@@ -515,10 +565,10 @@ class Model(nn.Module):
                 val_fp = 0
                 for val_step_ndx, data in enumerate(false_positive_val_data):
                     with torch.no_grad():
-                        x_val, y_val = data[0].to(self.device), data[1].to(self.device)
-                        val_predictions = self.model(x_val)
+                        x_val, y_val = data[0].to(self.device), data[1].detach().cpu()
+                        val_predictions = self.model(x_val).detach().cpu()
                         val_fp += self.fp(val_predictions, y_val[..., None])
-                val_fp_per_hr = (val_fp/val_set_hrs).detach().cpu().numpy()
+                val_fp_per_hr = (val_fp/val_set_hrs).numpy()
                 self.history["val_fp_per_hr"].append(val_fp_per_hr)
 
             # Get recall on test clips
@@ -541,16 +591,21 @@ class Model(nn.Module):
 
             if step_ndx in val_steps and step_ndx > 1 and X_val is not None:
                 # Get metrics for balanced test examples of positive and negative clips
+                all_val_preds = []
+                all_val_targets = []
                 for val_step_ndx, data in enumerate(X_val):
                     with torch.no_grad():
-                        x_val, y_val = data[0].to(self.device), data[1].to(self.device)
-                        val_predictions = self.model(x_val)
-                        val_recall = self.recall(val_predictions, y_val[..., None]).detach().cpu().numpy()
-                        val_acc = self.accuracy(val_predictions, y_val[..., None].to(torch.int64))
-                        val_fp = self.fp(val_predictions, y_val[..., None])
-                self.history["val_accuracy"].append(val_acc.detach().cpu().numpy())
+                        x_val = data[0].to(self.device)
+                        all_val_preds.append(self.model(x_val).detach().cpu())
+                        all_val_targets.append(data[1].detach().cpu())
+                val_predictions = torch.cat(all_val_preds, dim=0)
+                y_val_cpu = torch.cat(all_val_targets, dim=0)
+                val_recall = self.recall(val_predictions, y_val_cpu[..., None]).numpy()
+                val_acc = self.accuracy(val_predictions, y_val_cpu[..., None].to(torch.int64))
+                val_fp = self.fp(val_predictions, y_val_cpu[..., None])
+                self.history["val_accuracy"].append(val_acc.numpy())
                 self.history["val_recall"].append(val_recall)
-                self.history["val_n_fp"].append(val_fp.detach().cpu().numpy())
+                self.history["val_n_fp"].append(val_fp.numpy())
 
             # Save models with a validation score above/below the 90th percentile
             # of the validation scores up to that point
@@ -558,7 +613,12 @@ class Model(nn.Module):
                 if self.history["val_n_fp"][-1] <= np.percentile(self.history["val_n_fp"], 50) and \
                    self.history["val_recall"][-1] >= np.percentile(self.history["val_recall"], 5):
                     # logging.info("Saving checkpoint with metrics >= to targets!")
-                    self.best_models.append(copy.deepcopy(self.model))
+                    ckpt_copy = (
+                        hardware_accel.safe_deepcopy_model(self.model, self.device)
+                        if hardware_accel is not None
+                        else copy.deepcopy(self.model)
+                    )
+                    self.best_models.append(ckpt_copy)
                     self.best_model_scores.append({"training_step_ndx": step_ndx, "val_n_fp": self.history["val_n_fp"][-1],
                                                    "val_recall": self.history["val_recall"][-1],
                                                    "val_accuracy": self.history["val_accuracy"][-1],
@@ -673,7 +733,7 @@ if __name__ == '__main__':
                 output_dir=positive_train_output_dir, auto_reduce_batch_size=True,
                 file_names=[uuid.uuid4().hex + ".wav" for i in range(config["n_samples"])]
             )
-            torch.cuda.empty_cache()
+            _empty_accel_cache()
         else:
             logging.warning(f"Skipping generation of positive clips for training, as ~{config['n_samples']} already exist")
 
@@ -687,7 +747,7 @@ if __name__ == '__main__':
                              batch_size=config["tts_batch_size"],
                              noise_scales=[1.0], noise_scale_ws=[1.0], length_scales=[0.75, 1.0, 1.25],
                              output_dir=positive_test_output_dir, auto_reduce_batch_size=True)
-            torch.cuda.empty_cache()
+            _empty_accel_cache()
         else:
             logging.warning(f"Skipping generation of positive clips testing, as ~{config['n_samples_val']} already exist")
 
@@ -710,7 +770,7 @@ if __name__ == '__main__':
                              output_dir=negative_train_output_dir, auto_reduce_batch_size=True,
                              file_names=[uuid.uuid4().hex + ".wav" for i in range(config["n_samples"])]
                              )
-            torch.cuda.empty_cache()
+            _empty_accel_cache()
         else:
             logging.warning(f"Skipping generation of negative clips for training, as ~{config['n_samples']} already exist")
 
@@ -731,7 +791,7 @@ if __name__ == '__main__':
                              batch_size=config["tts_batch_size"]//7,
                              noise_scales=[1.0], noise_scale_ws=[1.0], length_scales=[0.75, 1.0, 1.25],
                              output_dir=negative_test_output_dir, auto_reduce_batch_size=True)
-            torch.cuda.empty_cache()
+            _empty_accel_cache()
         else:
             logging.warning(f"Skipping generation of negative clips for testing, as ~{config['n_samples_val']} already exist")
 
@@ -784,29 +844,37 @@ if __name__ == '__main__':
                 n_cpus = 1
             else:
                 n_cpus = n_cpus//2
+            compute_mode = config.get("compute_mode")
+            if hardware_accel is not None:
+                exec_plan = hardware_accel.resolve_execution_plan(compute_mode, model_type=config.get("model_type", "dnn"))
+                feat_device = exec_plan["onnx_device_flag"]
+            else:
+                feat_device = "gpu" if torch.cuda.is_available() else "cpu"
+            feat_ncpu = 1 if feat_device == "gpu" else max(1, n_cpus)
+
             compute_features_from_generator(positive_clips_train_generator, n_total=len(os.listdir(positive_train_output_dir)),
                                             clip_duration=config["total_length"],
                                             output_file=os.path.join(feature_save_dir, "positive_features_train.npy"),
-                                            device="gpu" if torch.cuda.is_available() else "cpu",
-                                            ncpu=n_cpus if not torch.cuda.is_available() else 1)
+                                            device=feat_device,
+                                            ncpu=feat_ncpu)
 
             compute_features_from_generator(negative_clips_train_generator, n_total=len(os.listdir(negative_train_output_dir)),
                                             clip_duration=config["total_length"],
                                             output_file=os.path.join(feature_save_dir, "negative_features_train.npy"),
-                                            device="gpu" if torch.cuda.is_available() else "cpu",
-                                            ncpu=n_cpus if not torch.cuda.is_available() else 1)
+                                            device=feat_device,
+                                            ncpu=feat_ncpu)
 
             compute_features_from_generator(positive_clips_test_generator, n_total=len(os.listdir(positive_test_output_dir)),
                                             clip_duration=config["total_length"],
                                             output_file=os.path.join(feature_save_dir, "positive_features_test.npy"),
-                                            device="gpu" if torch.cuda.is_available() else "cpu",
-                                            ncpu=n_cpus if not torch.cuda.is_available() else 1)
+                                            device=feat_device,
+                                            ncpu=feat_ncpu)
 
             compute_features_from_generator(negative_clips_test_generator, n_total=len(os.listdir(negative_test_output_dir)),
                                             clip_duration=config["total_length"],
                                             output_file=os.path.join(feature_save_dir, "negative_features_test.npy"),
-                                            device="gpu" if torch.cuda.is_available() else "cpu",
-                                            ncpu=n_cpus if not torch.cuda.is_available() else 1)
+                                            device=feat_device,
+                                            ncpu=feat_ncpu)
         else:
             logging.warning("Openwakeword features already exist, skipping data augmentation and feature generation")
 
@@ -816,7 +884,9 @@ if __name__ == '__main__':
         input_shape = F.get_embedding_shape(config["total_length"]//16000)  # training data is always 16 khz
 
         oww = Model(n_classes=1, input_shape=input_shape, model_type=config["model_type"],
-                    layer_dim=config["layer_size"], seconds_per_example=1280*input_shape[0]/16000)
+                    layer_dim=config["layer_size"], n_blocks=config.get("n_blocks", 1),
+                    seconds_per_example=1280*input_shape[0]/16000,
+                    device_mode=config.get("compute_mode"))
 
         # Create data transform function for batch generation to handle differ clip lengths (todo: write tests for this)
         def f(x, n=16):
@@ -872,12 +942,14 @@ if __name__ == '__main__':
             dl_kwargs["prefetch_factor"] = 16
         X_train = torch.utils.data.DataLoader(IterDataset(batch_generator), **dl_kwargs)
 
+        val_batch_cap = int(config.get("val_batch_size") or os.environ.get("WAKESTACK_VAL_BATCH_SIZE") or 2048)
+
         X_val_fp = np.load(config["false_positive_validation_data_path"])
         X_val_fp = np.array([X_val_fp[i:i+input_shape[0]] for i in range(0, X_val_fp.shape[0]-input_shape[0], 1)])  # reshape to match model
         X_val_fp_labels = np.zeros(X_val_fp.shape[0]).astype(np.float32)
         X_val_fp = torch.utils.data.DataLoader(
             torch.utils.data.TensorDataset(torch.from_numpy(X_val_fp), torch.from_numpy(X_val_fp_labels)),
-            batch_size=len(X_val_fp_labels)
+            batch_size=min(len(X_val_fp_labels), val_batch_cap)
         )
 
         X_val_pos = np.load(os.path.join(feature_save_dir, "positive_features_test.npy"))
@@ -889,7 +961,7 @@ if __name__ == '__main__':
                 torch.from_numpy(np.vstack((X_val_pos, X_val_neg))),
                 torch.from_numpy(labels)
                 ),
-            batch_size=len(labels)
+            batch_size=min(len(labels), val_batch_cap)
         )
 
         # Run auto training

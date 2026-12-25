@@ -80,16 +80,29 @@ class AudioFeatures():
             sessionOptions.inter_op_num_threads = ncpu
             sessionOptions.intra_op_num_threads = ncpu
 
+            try:
+                import hardware_accel
+                providers = hardware_accel.get_onnx_providers(
+                    "cpu" if device == "cpu" else None,
+                    ort.get_available_providers(),
+                )
+            except Exception:
+                avail = ort.get_available_providers()
+                if device == "gpu":
+                    gpu_priority = ["ROCMExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+                    providers = [p for p in gpu_priority if p in avail] or ["CPUExecutionProvider"]
+                else:
+                    providers = ["CPUExecutionProvider"]
+
             # Melspectrogram model
             self.melspec_model = ort.InferenceSession(melspec_model_path, sess_options=sessionOptions,
-                                                      providers=["CUDAExecutionProvider"] if device == "gpu" else ["CPUExecutionProvider"])
+                                                      providers=providers)
             self.onnx_execution_provider = self.melspec_model.get_providers()[0]
             self.melspec_model_predict = lambda x: self.melspec_model.run(None, {'input': x})
 
             # Audio embedding model
             self.embedding_model = ort.InferenceSession(embedding_model_path, sess_options=sessionOptions,
-                                                        providers=["CUDAExecutionProvider"] if device == "gpu"
-                                                        else ["CPUExecutionProvider"])
+                                                        providers=providers)
             self.embedding_model_predict = lambda x: self.embedding_model.run(None, {'input_1': x})[0].squeeze()
 
         elif inference_framework == "tflite":
@@ -273,7 +286,7 @@ class AudioFeatures():
         for i in range(0, max(batch_size, x.shape[0]), batch_size):
             batch = x[i:i+batch_size]
 
-            if "CUDA" in self.onnx_execution_provider:
+            if any(k in self.onnx_execution_provider for k in ("CUDA", "ROCM", "Dml")):
                 result = self._get_melspectrogram(batch)
 
             elif pool:
@@ -335,7 +348,7 @@ class AudioFeatures():
 
             if len(batch) >= batch_size or ndx+1 == x.shape[0]:
                 batch = np.array(batch).astype(np.float32)
-                if "CUDA" in self.onnx_execution_provider:
+                if any(k in self.onnx_execution_provider for k in ("CUDA", "ROCM", "Dml")):
                     result = self.embedding_model_predict(batch)
 
                 elif pool:

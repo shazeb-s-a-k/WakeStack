@@ -79,13 +79,19 @@ def generate_samples(
 
     _LOGGER.debug("Loading %s", model)
     model_path = Path(model)
-    model = torch.load(model_path)
+    model = torch.load(model_path, map_location="cpu", weights_only=False)
     model.eval()
     _LOGGER.info("Successfully loaded the model")
 
-    if torch.cuda.is_available():
-        model.cuda()
-        _LOGGER.debug("CUDA available, using GPU")
+    try:
+        import hardware_accel
+        piper_device = hardware_accel.get_torch_device("piper")
+    except Exception:
+        piper_device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    if str(piper_device) != "cpu":
+        model = model.to(piper_device)
+        _LOGGER.debug("Using GPU device for Piper TTS: %s", piper_device)
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -168,15 +174,21 @@ def generate_samples(
                 counter = 1
                 while oom_error is True:
                     try:
-                        audio = generate_audio(model, speaker_1[0:batch_size//counter], speaker_2[0:batch_size//counter], phoneme_ids[0:batch_size//counter],
-                                               slerp_weight, noise_scale, noise_scale_w, length_scale, max_len)
+                        cur_bs = max(1, batch_size // counter)
+                        audio = generate_audio(model, speaker_1[0:cur_bs], speaker_2[0:cur_bs], phoneme_ids[0:cur_bs],
+                                               slerp_weight, noise_scale, noise_scale_w, length_scale, max_len,
+                                               device=piper_device)
                         oom_error = False
-                    except torch.cuda.OutOfMemoryError:
-                        torch.cuda.empty_cache()
+                    except RuntimeError as exc:
+                        if "out of memory" not in str(exc).lower():
+                            raise
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                         gc.collect()
                         counter += 1  # reduce batch size to avoid OOM errors
             else:
-                audio = generate_audio(model, speaker_1, speaker_2, phoneme_ids, slerp_weight, noise_scale, noise_scale_w, length_scale, max_len)
+                audio = generate_audio(model, speaker_1, speaker_2, phoneme_ids, slerp_weight, noise_scale, noise_scale_w, length_scale, max_len,
+                                       device=piper_device)
 
             # Resample audio
             audio = resampler(audio.cpu()).numpy()
@@ -223,15 +235,18 @@ def remove_silence(x, frame_duration=.030, sample_rate=16000, min_start = 2000):
             x_new.extend(x[i:i+step_size].tolist())
     return np.array(x_new).astype(np.int16)
 
-def generate_audio(model, speaker_1, speaker_2, phoneme_ids, slerp_weight, noise_scale, noise_scale_w, length_scale, max_len):
+def generate_audio(model, speaker_1, speaker_2, phoneme_ids, slerp_weight, noise_scale, noise_scale_w, length_scale, max_len, device=None):
     x = torch.LongTensor(phoneme_ids)
     x_lengths = torch.LongTensor([len(i) for i in phoneme_ids])
 
-    if torch.cuda.is_available():
-        speaker_1 = speaker_1.cuda()
-        speaker_2 = speaker_2.cuda()
-        x = x.cuda()
-        x_lengths = x_lengths.cuda()
+    if device is None:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    if str(device) != "cpu":
+        speaker_1 = speaker_1.to(device)
+        speaker_2 = speaker_2.to(device)
+        x = x.to(device)
+        x_lengths = x_lengths.to(device)
 
     x, m_p_orig, logs_p_orig, x_mask = model.enc_p(x, x_lengths)
     emb0 = model.emb_g(speaker_1)

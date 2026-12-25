@@ -1,18 +1,18 @@
-﻿<div align="center">
+<div align="center">
 
 # ⚡ WakeStack
 
-### Lightweight, CPU-Optimized Custom Wake Word Training Suite
+### Custom Wake Word Training Suite (GPU / ROCm / DirectML / CPU)
 
-[![Python](https://img.shields.io/badge/Python-3.9%20%7C%203.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://python.org)
 [![openWakeWord](https://img.shields.io/badge/openWakeWord-v0.6.0-blue)](https://github.com/dscripka/openWakeWord)
-[![PyTorch](https://img.shields.io/badge/PyTorch-CPU%20%26%20CUDA-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org)
+[![PyTorch](https://img.shields.io/badge/PyTorch-DirectML%20%7C%20ROCm%20%7C%20CUDA%20%7C%20CPU-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)]()
 
-**WakeStack** is a streamlined, CUI/CLI-first automated suite for training high-accuracy, production-grade custom wake words using **openWakeWord** and **Piper TTS**.
+**WakeStack** is a streamlined visual (`gui.bat`) and CLI/CUI (`train.bat`) automated suite for training high-accuracy, production-grade custom wake words using **openWakeWord** and **Piper TTS**.
 
-*Designed from the ground up to be lightweight, dependable, and accessible on low-end PCs without needing expensive GPU cloud setups or complex machine learning pipelines.*
+*Designed from the ground up to run both on standard low-end CPUs AND hardware-accelerated GPUs (AMD DirectML, AMD ROCm 7.x, Intel Arc, NVIDIA CUDA) with built-in 4 GB VRAM protection.*
 
 </div>
 
@@ -22,11 +22,11 @@
 
 Most wake word training tools either require heavy cloud subscriptions, break frequently in Google Colab disconnects, or demand multi-gigabyte browser GUIs that starve system RAM during training.
 
-**WakeStack is built for efficiency:**
-- 🖥️ **Low-End PC Friendly**: Runs comfortably on standard CPUs (Intel Core i3/i5/i7, AMD Ryzen). No dedicated GPU required!
-- ⚡ **Zero Bloat (CUI-First)**: Lightweight console interface saves every megabyte of RAM and CPU cycle for model training.
-- 🎯 **Single-File Configuration**: You only ever need to edit `config.py` to train a new wake word.
-- 🔁 **1-Click Full Automation (`train.bat`)**: Automatically generates synthetic voices, applies room reverb filters, extracts embeddings, trains neural network classifiers, and exports `.onnx` and `.tflite` models.
+**WakeStack is built for speed, flexibility, and zero bloat:**
+- 🖥️ **Visual Studio GUI (`gui.bat`) + CUI/CLI (`train.bat`)**: Configure target wake words, phonetic variants, custom negatives, compute modes, and quality presets visually in **WakeStack Studio**, then train directly in the live console or open `train.bat`.
+- ⚡ **Multi-Backend Acceleration**: Supports **AMD DirectML** (RX 6000/7000 on Windows), **AMD ROCm 7.x**, **NVIDIA CUDA**, and pure **CPU** fallback with automatic 4 GB VRAM guards.
+- 🎯 **Safe In-Place Configuration (`config.py`)**: Changes made in WakeStack Studio write directly to `config.py` with syntax validation so `train.bat` and `pipeline.py` always stay in sync.
+- 🔁 **4 Quality Presets**: Choose `Minimal`, `Medium` (~1h), `High` (2-4h), or `Ultra High / Industrial Grade` (overnight multi-block).
 - 🎙️ **Live Console Microphone Tester (`test_mic.py`)**: Speak into your microphone and watch live volume & confidence meters in real time.
 - 🧹 **1-Click Cache Cleaner (`clean.bat`)**: Safely reclaims gigabytes of temporary training clips without touching your trained models or datasets.
 
@@ -78,21 +78,13 @@ python download_datasets.py
 
 ## 🎙️ Training Any Wake Word in 3 Steps
 
-### Step 1: Configure Your Wake Word in `config.py`
-Open [`config.py`](config.py) and enter your wake word phrase:
+### Step 1: Configure Visually in WakeStack Studio (`gui.bat`) or `config.py`
+Double-click **`gui.bat`** (or run `python gui.py`) to open **WakeStack Studio**:
+1. Type your wake word phrases & phonetic variants (one per line) and set a **Model Name** (`Auto From Phrase` builds a valid identifier automatically).
+2. Pick your **Compute Mode** (`AUTO`, `GPU`, `AMD ROCm`, `DirectML`, `CUDA`, `CPU`) and **Quality Preset** (`Minimal`, `Medium`, `High`, `Ultra High`, or `Custom`).
+3. Click **`1. Configure (Save config.py)`** to save cleanly to `config.py` — or click **`2. Configure & Dry-Run`**, **`Start Training Here`**, or **`Launch train.bat Terminal`**.
 
-```python
-# The wake word phrase(s) to train (phonetic variations improve accuracy)
-TARGET_PHRASES = ["hey computer", "computer"]
-
-# Output model name (will generate hey_computer.onnx)
-MODEL_NAME = "hey_computer"
-
-# Choose preset:
-#   "PRODUCTION" : 400,000 steps, 50,000 samples (~4-8 hrs on CPU, production-grade accuracy)
-#   "FAST_TEST"  : 20,000 steps, 5,000 samples (~15-30 mins, quick validation run)
-PRESET = "PRODUCTION"
-```
+*(You can still edit [`config.py`](config.py) directly if you prefer headless text editing.)*
 
 ### Step 2: Run Training
 Double-click **`train.bat`** or run in your terminal:
@@ -122,21 +114,43 @@ Vol: [#####     ] | Score: [====================] 0.98  <=== *** WAKE WORD DETEC
 
 ```
 WakeStack/
-├── config.py                 # Primary user configuration file
-├── train.bat                 # 1-Click training launcher
+├── config.py                 # Primary user configuration & quality presets
+├── config_io.py              # AST-safe config.py reader/writer & environment checker
+├── gui.py                    # WakeStack Studio Tkinter GUI
+├── gui.bat                   # 1-Click WakeStack Studio launcher
+├── hardware_accel.py         # Unified ROCm 7.x / DirectML / CUDA / CPU hardware resolver
+├── train.bat                 # Interactive 1-Click GPU/CPU & Quality Preset launcher
 ├── test_mic.py               # Live real-time microphone tester
 ├── clean.bat                 # 1-Click cache cleaner to reclaim disk space
-├── setup.bat                 # 1-Click environment setup script
-├── pipeline.py               # Master training engine & orchestrator
-├── verify.py                 # ONNXRuntime & openWakeWord model validator
+├── setup.bat                 # Interactive 1-Click GPU (DirectML/ROCm/CUDA) or CPU setup
+├── pipeline.py               # Master training engine & orchestrator (--device, --preset)
+├── verify.py                 # ONNXRuntime (GPU/CPU) & openWakeWord model validator
 ├── clean_cache.py            # Cache cleaner utility (preserves models)
 ├── setup_resources.py        # Downloader for base audio encoders & Piper TTS
 ├── download_datasets.py      # Downloader for Hugging Face ACAV100M datasets
-├── requirements.txt          # Python dependencies
+├── requirements.txt          # Core dependencies
+├── requirements-rocm7.txt    # AMD ROCm 7.2+ native wheel profile (Python 3.12+ RDNA3/4)
 ├── exported_models/          # Your finished .onnx and .tflite models
 ├── piper_sample_generator/   # Piper TTS synthetic voice engine & impulse filters
-└── openwakeword/             # Core openWakeWord framework (Windows patched)
+└── openwakeword/             # Core openWakeWord framework (Windows + GPU patched)
 ```
+
+---
+
+## ⚡ Compute Backends & Quality Presets (`train.bat`)
+
+WakeStack automatically probes your hardware and lets you select both your compute mode and training quality tier interactively when running `train.bat` (or non-interactively via `python pipeline.py --device <mode> --preset <tier>`):
+
+### Supported Compute Modes (`--device`)
+- **`auto` / `gpu`**: Automatically activates native **AMD ROCm HIP (`7.x`)**, **NVIDIA CUDA**, or **Windows DirectML** (`DmlExecutionProvider` for `melspectrogram.onnx` & `embedding_model.onnx` + DirectML-compatible DNN training), with automatic 4 GB VRAM batch guards and CPU fallback for unsupported ops (e.g., VITS TTS / LSTM cells on DirectML).
+- **`rocm`**: Targets AMD ROCm HIP (`ROCMExecutionProvider` + HIP PyTorch) and automatically bridges via Windows DirectML when running on Windows RDNA 2 GPUs (e.g., RX 6500 XT).
+- **`cpu`**: Pure multi-core CPU fallback for portability on any PC.
+
+### Training Quality Presets (`--preset`)
+1. **`MINIMAL`** — Fast pipeline check (~10–20 min | 15,000 steps, 3,000 samples, `32`-dim, `1` block)
+2. **`MEDIUM`** — Balanced everyday accuracy (~1 hour | 100,000 steps, 20,000 samples, `32`-dim, `1` block)
+3. **`HIGH`** — Production standard (~2–4 hours | 350,000 steps, 50,000 samples, `64`-dim, `2` blocks)
+4. **`ULTRA_HIGH`** — Industrial grade overnight run (multi-hour | 850,000 steps, 100,000 samples, `128`-dim, `3` blocks, `8x` augmentation, strict `0.10` FP/hr target)
 
 ---
 

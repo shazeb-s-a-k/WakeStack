@@ -687,7 +687,11 @@ def augment_clips(
             augmented_clips.append(torch.from_numpy(augment1(samples=clip_data, sample_rate=16000)))
 
         # Do second pass augmentations
-        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+        try:
+            import hardware_accel
+            device = hardware_accel.get_torch_device("augment")
+        except Exception:
+            device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
         augmented_batch = augment2(samples=torch.vstack(augmented_clips).unsqueeze(dim=1).to(device), sample_rate=16000).squeeze(axis=1)
 
         # Do reverberation

@@ -1,0 +1,9 @@
+# AMD ROCm 7.2+ Windows / Linux Wheel Stack
+# Windows native ROCm wheels require Python 3.12 and RDNA 3 / RDNA 4 (gfx1100+) GPUs.
+# For AMD RX 6000 (RDNA 2, e.g. RX 6500 XT) on Windows, use setup.bat Option [1] (DirectML).
+--index-url https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/
+torch==2.9.1+rocm7.2.1
+torchaudio
+torchvision
+numpy>=1.22.0,<2.0.0
+protobuf==3.20.3

@@ -1,4 +1,4 @@
-﻿"""
+"""
 =============================================================================
                   openWakeWord Model Verification Suite
 =============================================================================
@@ -26,7 +26,7 @@ from openwakeword.model import Model
 import onnxruntime as ort
 import config
 
-def verify_model(model_path_str):
+def verify_model(model_path_str, device_mode="auto"):
     model_path = Path(model_path_str)
     
     print("\n" + "="*70)
@@ -45,7 +45,13 @@ def verify_model(model_path_str):
     # Step 1: Raw ONNXRuntime Verification
     print(f"\n[2/3] ONNXRuntime Graph Validation:")
     try:
-        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        try:
+            import hardware_accel
+            providers = hardware_accel.get_onnx_providers(device_mode, ort.get_available_providers())
+        except Exception:
+            providers = ["CPUExecutionProvider"]
+        session = ort.InferenceSession(str(model_path), providers=providers)
+        print(f"  Provider    : {session.get_providers()[0]}")
         
         inputs = session.get_inputs()
         outputs = session.get_outputs()
@@ -99,6 +105,7 @@ def verify_model(model_path_str):
 def main():
     parser = argparse.ArgumentParser(description="Verify openWakeWord ONNX Model")
     parser.add_argument("--model", type=str, default=None, help="Path to ONNX model to verify")
+    parser.add_argument("--device", type=str, default="auto", help="Execution provider mode: auto, gpu, rocm, directml, cuda, cpu")
     args = parser.parse_args()
 
     target_path = None
@@ -123,7 +130,7 @@ def main():
         print(f"[ERROR] No model found to verify. Train one first or pass --model <path>")
         sys.exit(1)
 
-    success = verify_model(target_path)
+    success = verify_model(target_path, device_mode=args.device)
     sys.exit(0 if success else 1)
 
 if __name__ == "__main__":

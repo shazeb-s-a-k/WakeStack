@@ -1,4 +1,4 @@
-﻿"""
+"""
 =============================================================================
                   Wake Word Training Configuration File
 =============================================================================
@@ -43,36 +43,95 @@ TARGET_PHRASES = [
 MODEL_NAME = "hey_shavis_v3"
 
 # ===========================================================================
-# 2. TRAINING PRESETS
+# 2. COMPUTE BACKEND & TRAINING QUALITY PRESETS
 # ===========================================================================
-# Choose between:
-#   "PRODUCTION" : Full training (400k steps, 50k samples) - Best accuracy & lowest false positives (~4-8 hours)
-#   "FAST_TEST"  : Quick test run (20k steps, 5k samples)  - Tests the whole pipeline in ~15-30 minutes
-#   "CUSTOM"     : Uses the manual hyperparameter overrides defined below
-PRESET = "PRODUCTION"
+# Compute backend selection:
+#   "AUTO"     : Automatically picks best GPU (ROCm HIP / NVIDIA CUDA / Windows DirectML), or CPU fallback
+#   "GPU"      : Prefer GPU acceleration (AMD DirectML, AMD ROCm, or NVIDIA CUDA)
+#   "ROCM"     : Prefer AMD ROCm (HIP / ROCMExecutionProvider; bridges to DirectML on Windows Navi GPUs)
+#   "DIRECTML" : Windows DirectML GPU backend (AMD RX 6000/7000, Intel Arc, DX12)
+#   "CUDA"     : NVIDIA CUDA backend
+#   "CPU"      : Force CPU-only execution (safe fallback for any PC)
+COMPUTE_MODE = os.environ.get("WAKESTACK_DEVICE", "AUTO")
+
+# Quality Presets (can be overridden interactively via train.bat or --preset):
+#   "MINIMAL"    : Fast pipeline smoke/validation run (~10-20 min)
+#   "MEDIUM"     : Balanced everyday wake word (~1 hour)
+#   "HIGH"       : High-accuracy production model (~2-4 hours)
+#   "ULTRA_HIGH" : Industrial grade overnight run (multi-hour, deep network, max false-positive rejection)
+#   "CUSTOM"     : Use manual hyperparameter values defined below
+QUALITY_PRESETS = {
+    "MINIMAL": {
+        "label": "Minimal (Fast validation run, ~10-20 min)",
+        "STEPS": 15000,
+        "N_SAMPLES": 3000,
+        "N_SAMPLES_VAL": 1000,
+        "AUGMENTATION_ROUNDS": 2,
+        "MODEL_TYPE": "dnn",
+        "LAYER_SIZE": 32,
+        "N_BLOCKS": 1,
+        "MAX_NEGATIVE_WEIGHT": 500,
+        "TARGET_ACCURACY": 0.55,
+        "TARGET_RECALL": 0.30,
+        "TARGET_FALSE_POSITIVES_PER_HOUR": 0.5,
+    },
+    "MEDIUM": {
+        "label": "Medium (~1 hour balanced quality)",
+        "STEPS": 100000,
+        "N_SAMPLES": 20000,
+        "N_SAMPLES_VAL": 2500,
+        "AUGMENTATION_ROUNDS": 3,
+        "MODEL_TYPE": "dnn",
+        "LAYER_SIZE": 32,
+        "N_BLOCKS": 1,
+        "MAX_NEGATIVE_WEIGHT": 1000,
+        "TARGET_ACCURACY": 0.65,
+        "TARGET_RECALL": 0.35,
+        "TARGET_FALSE_POSITIVES_PER_HOUR": 0.25,
+    },
+    "HIGH": {
+        "label": "High (Production standard, ~2-4 hours)",
+        "STEPS": 350000,
+        "N_SAMPLES": 50000,
+        "N_SAMPLES_VAL": 5000,
+        "AUGMENTATION_ROUNDS": 5,
+        "MODEL_TYPE": "dnn",
+        "LAYER_SIZE": 64,
+        "N_BLOCKS": 2,
+        "MAX_NEGATIVE_WEIGHT": 1200,
+        "TARGET_ACCURACY": 0.72,
+        "TARGET_RECALL": 0.45,
+        "TARGET_FALSE_POSITIVES_PER_HOUR": 0.15,
+    },
+    "ULTRA_HIGH": {
+        "label": "Ultra High / Industrial Grade (Several hours / Overnight)",
+        "STEPS": 850000,
+        "N_SAMPLES": 100000,
+        "N_SAMPLES_VAL": 10000,
+        "AUGMENTATION_ROUNDS": 8,
+        "MODEL_TYPE": "dnn",
+        "LAYER_SIZE": 128,
+        "N_BLOCKS": 3,
+        "MAX_NEGATIVE_WEIGHT": 1600,
+        "TARGET_ACCURACY": 0.78,
+        "TARGET_RECALL": 0.55,
+        "TARGET_FALSE_POSITIVES_PER_HOUR": 0.10,
+    },
+}
+
+PRESET = os.environ.get("WAKESTACK_PRESET", "HIGH").strip().upper()
 
 # ===========================================================================
-# 3. HYPERPARAMETERS (Used when PRESET == "CUSTOM", or as defaults)
+# 3. HYPERPARAMETERS (Auto-populated from PRESET, or customized below)
 # ===========================================================================
-if PRESET == "FAST_TEST":
-    STEPS = 20000
-    N_SAMPLES = 5000
-    N_SAMPLES_VAL = 1000
-    AUGMENTATION_ROUNDS = 2
-elif PRESET == "PRODUCTION":
-    STEPS = 400000
-    N_SAMPLES = 50000
-    N_SAMPLES_VAL = 5000
-    AUGMENTATION_ROUNDS = 5
-else:  # "CUSTOM"
-    STEPS = 400000
-    N_SAMPLES = 50000
-    N_SAMPLES_VAL = 5000
-    AUGMENTATION_ROUNDS = 5
-
-# Neural Network Architecture
-MODEL_TYPE = "dnn"          # "dnn" (recommended) or "rnn"
-LAYER_SIZE = 16             # Hidden layer dimension (16 or 32 for ultra-fast low-latency inference)
+# Defaults for CUSTOM mode:
+STEPS = 350000
+N_SAMPLES = 50000
+N_SAMPLES_VAL = 5000
+AUGMENTATION_ROUNDS = 5
+MODEL_TYPE = "dnn"          # "dnn" (recommended for GPU/DirectML/ROCm & edge) or "rnn"
+LAYER_SIZE = 64             # Hidden layer dimension (32, 64, or 128)
+N_BLOCKS = 2                # Residual MLP blocks (1=compact, 2=high, 3=industrial grade)
 
 # Batch sizes for synthetic generation & augmentation
 TTS_BATCH_SIZE = 50
@@ -89,10 +148,60 @@ CUSTOM_NEGATIVE_PHRASES = [
 ]
 
 # Optimization and Thresholds
-MAX_NEGATIVE_WEIGHT = 1000
-TARGET_ACCURACY = 0.6
-TARGET_RECALL = 0.25
-TARGET_FALSE_POSITIVES_PER_HOUR = 0.2
+MAX_NEGATIVE_WEIGHT = 1200
+TARGET_ACCURACY = 0.72
+TARGET_RECALL = 0.45
+TARGET_FALSE_POSITIVES_PER_HOUR = 0.15
+
+
+def apply_preset(preset_name: str) -> str:
+    """Apply a named quality preset (supports aliases FAST_TEST/PRODUCTION/ULTRA)."""
+    global PRESET, STEPS, N_SAMPLES, N_SAMPLES_VAL, AUGMENTATION_ROUNDS
+    global MODEL_TYPE, LAYER_SIZE, N_BLOCKS
+    global MAX_NEGATIVE_WEIGHT, TARGET_ACCURACY, TARGET_RECALL, TARGET_FALSE_POSITIVES_PER_HOUR
+
+    aliases = {
+        "FAST_TEST": "MINIMAL",
+        "FAST": "MINIMAL",
+        "MIN": "MINIMAL",
+        "1": "MINIMAL",
+        "MED": "MEDIUM",
+        "2": "MEDIUM",
+        "PRODUCTION": "HIGH",
+        "3": "HIGH",
+        "ULTRA": "ULTRA_HIGH",
+        "INDUSTRIAL": "ULTRA_HIGH",
+        "ULTRAHIGH": "ULTRA_HIGH",
+        "ULTRA-HIGH": "ULTRA_HIGH",
+        "4": "ULTRA_HIGH",
+    }
+    key = str(preset_name or PRESET).strip().upper()
+    key = aliases.get(key, key)
+    if key == "CUSTOM":
+        PRESET = "CUSTOM"
+        return PRESET
+    if key not in QUALITY_PRESETS:
+        raise ValueError(
+            f"Unknown quality preset '{preset_name}'. Valid options: {', '.join(list(QUALITY_PRESETS.keys()) + ['CUSTOM'])}"
+        )
+
+    cfg = QUALITY_PRESETS[key]
+    PRESET = key
+    STEPS = cfg["STEPS"]
+    N_SAMPLES = cfg["N_SAMPLES"]
+    N_SAMPLES_VAL = cfg["N_SAMPLES_VAL"]
+    AUGMENTATION_ROUNDS = cfg["AUGMENTATION_ROUNDS"]
+    MODEL_TYPE = cfg["MODEL_TYPE"]
+    LAYER_SIZE = cfg["LAYER_SIZE"]
+    N_BLOCKS = cfg["N_BLOCKS"]
+    MAX_NEGATIVE_WEIGHT = cfg["MAX_NEGATIVE_WEIGHT"]
+    TARGET_ACCURACY = cfg["TARGET_ACCURACY"]
+    TARGET_RECALL = cfg["TARGET_RECALL"]
+    TARGET_FALSE_POSITIVES_PER_HOUR = cfg["TARGET_FALSE_POSITIVES_PER_HOUR"]
+    return PRESET
+
+
+apply_preset(PRESET)
 
 # ===========================================================================
 # 4. DATASET & RESOURCE PATHS
